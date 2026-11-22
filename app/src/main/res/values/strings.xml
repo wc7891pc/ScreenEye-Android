@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">慧眼屏幕助手</string>
+    <string name="access_service_label">慧眼屏幕助手 · 点击服务</string>
+    <string name="access_service_summary">只用来看懂屏幕并替你点按，不读取聊天内容</string>
+    <string name="access_service_desc">开启后，慧眼才能在你指定的位置点击、滑动和播放录制动作。服务不读取窗口里的隐私内容，所有识别都在手机本地完成，不联网、不上传。</string>
+</resources>

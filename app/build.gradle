@@ -1,0 +1,85 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+// 签名信息从仓库根目录的 keystore.properties 读取；该文件与 keystore/ 目录都不会进仓库。
+// 公开仓库里没有这两样东西时，构建仍能通过，只是 release 包处于未签名状态，
+// 需要用你自己的 keystore 执行 apksigner 重新签名后才能安装。
+def keystorePropsFile = rootProject.file('keystore.properties')
+def keystoreProps = new Properties()
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+def hasKeystore = keystorePropsFile.exists() && keystoreProps['storeFile'] != null
+
+android {
+    namespace 'com.huayan.screene'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.huayan.screene"
+        minSdk 26
+        targetSdk 34
+        versionCode 4
+        versionName "1.3"
+        ndk {
+            abiFilters 'arm64-v8a', 'armeabi-v7a'
+        }
+    }
+
+    signingConfigs {
+        release {
+            if (hasKeystore) {
+                storeFile rootProject.file(keystoreProps['storeFile'])
+                storePassword keystoreProps['storePassword']
+                keyAlias keystoreProps['keyAlias']
+                keyPassword keystoreProps['keyPassword']
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            shrinkResources false
+            if (hasKeystore) {
+                signingConfig signingConfigs.release
+            }
+        }
+        debug {
+            applicationIdSuffix ".debug"
+            versionNameSuffix "-debug"
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+
+    packaging {
+        resources {
+            excludes += ['META-INF/DEPENDENCIES', 'META-INF/LICENSE*', 'META-INF/NOTICE*',
+                         'META-INF/*.kotlin_module', 'META-INF/versions/9/OSGI-INF/MANIFEST.MF']
+        }
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core-ktx:1.13.1'
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.activity:activity-ktx:1.9.2'
+    implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
+    implementation 'com.google.android.material:material:1.12.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1'
+    // OCR：Google ML Kit 中文文字识别（闭源 SDK，构建时由 Gradle 从 Google Maven 拉取，本仓库不分发其二进制）
+    implementation 'com.google.mlkit:text-recognition-chinese:16.0.1'
+    // 模板匹配：OpenCV（Apache-2.0）
+    implementation 'org.opencv:opencv:4.14.0'
+
+    testImplementation 'junit:junit:4.13.2'
+}

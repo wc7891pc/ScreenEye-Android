@@ -1,0 +1,18 @@
+*.iml
+.gradle/
+/local.properties
+/.idea/
+.DS_Store
+/build/
+/app/build/
+/captures/
+.externalNativeBuild/
+.cxx/
+*.hprof
+
+# ---- 签名材料：绝对不要提交 ----
+/keystore/
+keystore.properties
+*.jks
+*.keystore
+*.p12
