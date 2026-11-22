@@ -22,6 +22,7 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Spinner
@@ -43,6 +44,8 @@ import com.huayan.screene.store.RulesRepository
 import com.huayan.screene.util.DraftBus
 import com.huayan.screene.util.Prefs
 import com.huayan.screene.util.ScreenUtil
+import com.huayan.screene.util.UpdateInfo
+import com.huayan.screene.util.Updater
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -81,6 +84,7 @@ class MainActivity : AppCompatActivity() {
     private var dryStop: Runnable? = null
     private var dryRestore: Boolean = false
     private var shownError: String? = null
+    private var updateCancelled: Boolean = false
 
     private val projectionLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == RESULT_OK && result.data != null) {
@@ -165,7 +169,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<TextView>(R.id.tvAbout).text = aboutText()
+        findViewById<TextView>(R.id.tvAppVersion).text = "当前版本 v${Updater.currentVersionName(this)}"
         handler.post(refreshTask)
+        autoCheckUpdateIfDue()
     }
 
     override fun onResume() {
@@ -322,7 +328,166 @@ class MainActivity : AppCompatActivity() {
             cm.setPrimaryClip(ClipData.newPlainText("慧眼日志", Logger.snapshot()))
             toast("日志已复制")
         }
+        findViewById<Button>(R.id.btnCheckUpdate).setOnClickListener { checkUpdate(silent = false) }
+        findViewById<MaterialSwitch>(R.id.swAutoCheck).apply {
+            isChecked = Prefs.updateAutoCheck
+            setOnCheckedChangeListener { _, checked -> Prefs.updateAutoCheck = checked }
+        }
     }
+
+    // ---------------- 检查更新（v1.4） ----------------
+
+    private fun autoCheckUpdateIfDue() {
+        if (!Prefs.updateAutoCheck) return
+        val now = System.currentTimeMillis()
+        if (now - Prefs.updateLastCheck < 24L * 3600 * 1000) return
+        handler.postDelayed({ if (!isFinishing) checkUpdate(silent = true) }, 2500)
+    }
+
+    private fun checkUpdate(silent: Boolean) {
+        if (isFinishing) return
+        val progress = if (silent) null else buildBusyDialog("正在查询新版本…", "来源：GitHub / Gitee Releases")
+        Thread {
+            var info: UpdateInfo? = null
+            var err: String? = null
+            try {
+                info = Updater.check(this, Prefs.updateSource == "gitee")
+            } catch (t: Throwable) {
+                err = t.message ?: t.javaClass.simpleName
+            }
+            Prefs.updateLastCheck = System.currentTimeMillis()
+            runOnUiThread {
+                progress?.dismiss()
+                when {
+                    err != null -> if (!silent) toast("检查更新失败：$err")
+                    info == null -> if (!silent) toast("已是最新版本 v${Updater.currentVersionName(this)}")
+                    else -> showUpdateInfo(info)
+                }
+            }
+        }.start()
+    }
+
+    private fun showUpdateInfo(info: UpdateInfo) {
+        val notes = info.notes.trim().ifEmpty { "（该版本没有填写更新说明）" }
+        val brief = if (notes.length > 1200) notes.take(1200) + "\n…（完整说明见发行页）" else notes
+        val sizeText = if (info.sizeBytes > 0) String.format(Locale.US, "%.1f MB", info.sizeBytes / 1048576.0) else "未知大小"
+        AlertDialog.Builder(this)
+            .setTitle("发现新版本 v${info.versionName}（${info.source}）")
+            .setMessage(
+                "当前版本：v${Updater.currentVersionName(this)}\n" +
+                    "安装包大小：$sizeText\n\n" +
+                    brief
+            )
+            .setPositiveButton("下载并安装") { _, _ -> startDownload(info) }
+            .setNeutralButton("去发行页") { _, _ -> openUrl(info.pageUrl) }
+            .setNegativeButton("稍后", null)
+            .show()
+    }
+
+    private fun startDownload(info: UpdateInfo) {
+        if (!Updater.canInstall(this)) {
+            toast("需要先允许「安装未知应用」，授权后回来再点一次")
+            Updater.openInstallPermissionPage(this)
+            return
+        }
+        updateCancelled = false
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+        }
+        val label = TextView(this).apply {
+            text = "正在准备下载…"
+            textSize = 13f
+            setPadding(0, 0, 0, dp(6))
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+            addView(label)
+            addView(bar)
+        }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("下载 v${info.versionName}")
+            .setView(box)
+            .setNegativeButton("取消") { d, _ ->
+                updateCancelled = true
+                d.dismiss()
+            }
+            .setCancelable(false)
+            .create()
+        dlg.show()
+        Thread {
+            try {
+                val apk = Updater.download(
+                    this,
+                    info,
+                    onProgress = { done, total ->
+                        val doneMb = String.format(Locale.US, "%.1f", done / 1048576.0)
+                        runOnUiThread {
+                            if (total > 0) {
+                                val pct = ((done * 100) / total).toInt().coerceIn(0, 100)
+                                val totalMb = String.format(Locale.US, "%.1f", total / 1048576.0)
+                                bar.progress = pct
+                                label.text = "已下载 $doneMb / $totalMb MB（$pct%）"
+                            } else {
+                                label.text = "已下载 $doneMb MB"
+                            }
+                        }
+                    },
+                    isCancelled = { updateCancelled }
+                )
+                runOnUiThread {
+                    dlg.dismiss()
+                    if (updateCancelled) {
+                        toast("已取消下载")
+                        return@runOnUiThread
+                    }
+                    toast("下载完成，正在打开系统安装器…")
+                    if (!Updater.install(this, apk)) {
+                        toast("请允许「安装未知应用」后重新下载安装")
+                    }
+                }
+            } catch (t: Throwable) {
+                runOnUiThread {
+                    dlg.dismiss()
+                    toast("下载失败：${t.message ?: t.javaClass.simpleName}")
+                }
+            }
+        }.start()
+    }
+
+    private fun buildBusyDialog(title: String, subtitle: String): AlertDialog {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(6))
+            addView(TextView(this@MainActivity).apply {
+                text = subtitle
+                textSize = 13f
+                setPadding(0, 0, 0, dp(10))
+            })
+            addView(ProgressBar(this@MainActivity).apply { isIndeterminate = true })
+        }
+        return AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(box)
+            .setCancelable(false)
+            .create()
+            .also { it.show() }
+    }
+
+    private fun openUrl(url: String) {
+        if (url.isEmpty()) {
+            toast("没有可打开的链接")
+            return
+        }
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (t: Throwable) {
+            toast("打不开浏览器：${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     private fun startCapture() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -621,7 +786,7 @@ class MainActivity : AppCompatActivity() {
         return """
             慧眼屏幕助手 · 安卓版 v$version（$date）
             
-            · 纯本地离线：ML Kit 中文 OCR + OpenCV 找图，不联网、不上传屏幕。
+            · 除「检查更新」会联网查询 GitHub / Gitee 的版本信息外，不联网、不上传屏幕。
             · 无 root：点击靠系统「无障碍服务」，取画面靠系统「屏幕捕获」授权。
             · 秒数规则只认数字后面带「秒」的倒计时，避免把血量、关卡号当秒数。
             · 没有多窗口/指定应用功能：规则作用于当前整块屏幕。

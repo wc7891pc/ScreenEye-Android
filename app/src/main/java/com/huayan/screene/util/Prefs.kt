@@ -48,4 +48,18 @@ object Prefs {
     var volumeStop: Boolean
         get() = p().getBoolean("volumeStop", false)
         set(value) = p().edit().putBoolean("volumeStop", value).apply()
+
+    // ---- 检查更新 ----
+    /** auto / github / gitee */
+    var updateSource: String
+        get() = p().getString("updateSource", "auto") ?: "auto"
+        set(value) = p().edit().putString("updateSource", value).apply()
+
+    var updateAutoCheck: Boolean
+        get() = p().getBoolean("updateAutoCheck", true)
+        set(value) = p().edit().putBoolean("updateAutoCheck", value).apply()
+
+    var updateLastCheck: Long
+        get() = p().getLong("updateLastCheck", 0L)
+        set(value) = p().edit().putLong("updateLastCheck", value).apply()
 }
