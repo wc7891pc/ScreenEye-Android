@@ -29,18 +29,26 @@ class RuleEngine(
     var isRunning: Boolean = false
         private set
 
+    /** 采集长时间出不来画面时，交给 CaptureService 去重建虚拟屏幕。 */
+    @Volatile
+    var onStall: (() -> Unit)? = null
+
     private var thread: Thread? = null
     private var actions: ExecutorService? = null
     private val runtime = HashMap<String, RuntimeState>()
     private val templateCache = HashMap<String, Bitmap>()
     private val ocrCache = HashMap<String, OcrResult>()
     private var ocrFrameAt = -1L
+    private var pickSince = 0L
+    private var lastStaleWarn = 0L
 
     fun start() {
         if (isRunning) return
         runtime.clear()
         ocrCache.clear()
         ocrFrameAt = -1L
+        pickSince = 0L
+        lastStaleWarn = 0L
         isRunning = true
         actions = Executors.newSingleThreadExecutor { r -> Thread(r, "screene-actions").apply { isDaemon = true } }
         val t = Thread({ loop() }, "screene-engine")
@@ -79,8 +87,27 @@ class RuleEngine(
 
     private fun tick() {
         val frame = frames.latest ?: return
-        if (SystemClock.elapsedRealtime() - frame.at > 2500L) return
-        if (PickBus.active) return
+        val now = SystemClock.elapsedRealtime()
+        if (PickBus.active) {
+            // 取点 / 框选没走完就切走了的话，别让整条规则线一直被它挡住
+            if (pickSince == 0L) pickSince = now
+            if (now - pickSince < PICK_TIMEOUT_MS) return
+            PickBus.reset()
+            pickSince = 0L
+            Logger.log("取点/框选超时，已自动恢复规则运行")
+        } else {
+            pickSince = 0L
+        }
+
+        val age = now - frame.at
+        if (age > FRAME_MAX_AGE_MS) {
+            if (now - lastStaleWarn > 8000L) {
+                lastStaleWarn = now
+                Logger.log("画面已 ${age / 1000} 秒没有更新，规则先等新画面")
+            }
+            if (age > FRAME_RECOVER_MS) onStall?.invoke()
+            return
+        }
 
         val rules = RulesRepository.all()
         val ids = rules.map { it.id }.toSet()
@@ -116,7 +143,10 @@ class RuleEngine(
 
     private fun processRule(rule: Rule, st: RuntimeState, frame: Frame) {
         val region = rule.region
-        val crop = frame.crop(region) ?: return
+        val crop = frame.crop(region) ?: run {
+            st.noteFrameSkip(rule)
+            return
+        }
         try {
             when (rule.trigger) {
                 Rule.TRIGGER_TEXT -> {
@@ -131,7 +161,6 @@ class RuleEngine(
                     }
                 }
                 Rule.TRIGGER_TIMER -> {
-                    if (st.timerFired) return
                     val ocr = ocrOf(frame, region, crop)
                     val (value, why) = TimerParser.parse(ocr.text)
                     val now = SystemClock.elapsedRealtime()
@@ -149,21 +178,22 @@ class RuleEngine(
                     if (st.timerValue == null || value != st.timerValue) {
                         st.timerValue = value
                         st.timerSince = now
-                        st.timerFired = false
                         return
                     }
                     if (now - st.timerSince >= (rule.timerSeconds.coerceAtLeast(0.2f) * 1000)) {
-                        st.timerFired = true
+                        // 触发之后把计时重新归零：同一个数字一直停着不动，过一个周期也该能再触发，
+                        // 不能像旧版那样一次之后就永久哑掉。
+                        st.timerSince = now
                         fire(rule, st, "秒数停在 $value 超过 ${rule.timerSeconds} 秒", null)
                     }
                 }
                 Rule.TRIGGER_TEMPLATE -> {
                     val path = rule.templatePath ?: run {
-                        Logger.log("规则「${rule.name}」：还没有图案")
+                        st.noteWarn(rule, "还没有图案")
                         return
                     }
                     val template = loadTemplate(path) ?: run {
-                        Logger.log("规则「${rule.name}」：图案文件不见了")
+                        st.noteWarn(rule, "图案文件不见了")
                         return
                     }
                     val threshold = Prefs.threshold / 100.0
@@ -179,47 +209,54 @@ class RuleEngine(
         }
     }
 
-    private fun fire(rule: Rule, st: RuntimeState, reason: String, matchCenter: Pair<Float, Float>?) {
-        st.count++
-        st.lastFire = SystemClock.elapsedRealtime()
-        val dry = Prefs.dryRun
-        if (dry) {
+    /**
+     * @return true 表示这一下真的执行了（或演练模式下算作命中）。
+     * 只有执行成功才累加次数、记冷却，避免「命中过一次之后就一直静默」。
+     */
+    private fun fire(rule: Rule, st: RuntimeState, reason: String, matchCenter: Pair<Float, Float>?): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (Prefs.dryRun) {
+            st.count++
+            st.lastFire = now
             Logger.log("规则「${rule.name}」：$reason → 演练模式，不点击")
-            return
+            return true
         }
-        val desc = when (rule.action) {
+        val desc: String? = when (rule.action) {
             Rule.ACTION_TAP -> {
-                if (!rule.hasPoint) {
-                    Logger.log("规则「${rule.name}」：$reason，但还没有取点击位置")
-                    return
-                }
-                if (rule.pointPx >= 0 && rule.pointPy >= 0) "点击 (${rule.pointPx}, ${rule.pointPy})"
+                if (!rule.hasPoint) null
+                else if (rule.pointPx >= 0 && rule.pointPy >= 0) "点击 (${rule.pointPx}, ${rule.pointPy})"
                 else "点击 (${(rule.pointX * 100).toInt()}%, ${(rule.pointY * 100).toInt()}%)"
             }
             Rule.ACTION_MATCH -> {
                 val c = matchCenter ?: if (rule.hasPoint) rule.pointX to rule.pointY else null
-                if (c == null) {
-                    Logger.log("规则「${rule.name}」：$reason，但没有可点的目标中心")
-                    return
-                }
-                if (!rule.hasPoint && rule.pointPx >= 0) "点击目标中心 (${rule.pointPx}, ${rule.pointPy})"
+                if (c == null) null
+                else if (!rule.hasPoint && rule.pointPx >= 0) "点击目标中心 (${rule.pointPx}, ${rule.pointPy})"
                 else "点击目标中心 (${(c.first * 100).toInt()}%, ${(c.second * 100).toInt()}%)"
             }
             Rule.ACTION_MACRO -> {
                 val macro = rule.macroId?.let { MacrosRepository.get(it) }
-                if (macro == null) {
-                    Logger.log("规则「${rule.name}」：没有选择动作")
-                    return
-                }
-                "播放动作「${macro.name}」"
+                if (macro == null) null else "播放动作「${macro.name}」"
             }
             Rule.ACTION_BACK -> "按返回键"
             Rule.ACTION_HOME -> "回主屏"
             else -> rule.action
         }
+        if (desc == null) {
+            val hint = when (rule.action) {
+                Rule.ACTION_TAP -> "还没取点击位置"
+                Rule.ACTION_MATCH -> "没有可点的目标中心"
+                Rule.ACTION_MACRO -> "没有选动作"
+                else -> "这个动作现在跑不了"
+            }
+            st.noteWarn(rule, "$reason，但$hint")
+            return false
+        }
+
+        st.count++
+        st.lastFire = now
         Logger.log("规则「${rule.name}」：$reason → $desc")
 
-        val exec = actions ?: return
+        val exec = actions ?: return true
         when (rule.action) {
             Rule.ACTION_TAP -> {
                 exec.execute {
@@ -236,7 +273,7 @@ class RuleEngine(
                 }
             }
             Rule.ACTION_MACRO -> {
-                val macro: Macro = rule.macroId?.let { MacrosRepository.get(it) } ?: return
+                val macro: Macro = rule.macroId?.let { MacrosRepository.get(it) } ?: return true
                 exec.execute { MacroPlayer.play(macro, dryRun = false, source = "规则「${rule.name}」") }
             }
             Rule.ACTION_BACK -> exec.execute {
@@ -250,6 +287,7 @@ class RuleEngine(
                 }
             }
         }
+        return true
     }
 
     fun recognizeOnce(rule: Rule): String {
@@ -316,13 +354,37 @@ class RuleEngine(
         var timerMisses = 0
         var signature = ""
         var lastMarkerWarn = 0L
-        var timerFired = false
+        var lastSkipWarn = 0L
+        var frameSkips = 0
 
         fun resetTimer() {
             timerValue = null
             timerSince = 0L
             timerMisses = 0
-            timerFired = false
         }
+
+        /** 同一个问题 8 秒内只提示一次，别把日志刷满。 */
+        fun noteWarn(rule: Rule, message: String) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastSkipWarn < 8000L) return
+            lastSkipWarn = now
+            Logger.log("规则「${rule.name}」：$message")
+        }
+
+        fun noteFrameSkip(rule: Rule) {
+            frameSkips++
+            if (frameSkips % 20 == 1) noteWarn(rule, "这一帧取不出识别区域，可能是画面还没出或区域太小")
+        }
+    }
+
+    companion object {
+        /** 画面超过这个时间没更新就先不判，避免拿旧画面乱点。 */
+        private const val FRAME_MAX_AGE_MS = 8000L
+
+        /** 更久还没画面就请采集端重建虚拟屏幕。 */
+        private const val FRAME_RECOVER_MS = 12000L
+
+        /** 取点 / 框选卡住的兜底时间。 */
+        private const val PICK_TIMEOUT_MS = 180_000L
     }
 }

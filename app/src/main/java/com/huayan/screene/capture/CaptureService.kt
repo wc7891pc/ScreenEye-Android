@@ -43,6 +43,28 @@ class CaptureService : Service() {
     private var lastH = 0
     private var lastRotation = -1
     private var running = false
+    private var frameFailures = 0
+    private var lastRecoverAt = 0L
+    private var lastRealFrameAt = 0L
+    private var stallWarned = false
+    private var keepAliveStarted = false
+
+    /** 系统不再推新帧时（画面完全静止），定期重发上一帧，让引擎的时间基准继续走。 */
+    private val keepAlive = object : Runnable {
+        override fun run() {
+            if (!running) return
+            val now = SystemClock.elapsedRealtime()
+            if (lastRealFrameAt > 0L && now - lastRealFrameAt > 500L) {
+                if (now - lastRealFrameAt <= 20000L) {
+                    frameSource.republishLatest(now)
+                } else if (!stallWarned) {
+                    stallWarned = true
+                    Logger.log("画面已 20 秒没有新内容，捕获可能失效；停止后重新开启屏幕捕获即可恢复")
+                }
+            }
+            captureHandler?.postDelayed(this, 500L)
+        }
+    }
 
     val frameSource = FrameSource()
     lateinit var engine: RuleEngine
@@ -51,6 +73,7 @@ class CaptureService : Service() {
     override fun onCreate() {
         super.onCreate()
         engine = RuleEngine(this, frameSource)
+        engine.onStall = { recoverCapture() }
         CaptureBus.service = this
         createChannel()
         Logger.log("屏幕捕获服务创建")
@@ -198,18 +221,22 @@ class CaptureService : Service() {
         ir.setOnImageAvailableListener({ r ->
             val image = try {
                 r.acquireLatestImage()
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                noteFrameFailure("取帧失败：${describe(t)}")
                 null
             } ?: return@setOnImageAvailableListener
             val now = SystemClock.elapsedRealtime()
             if (now - lastConversionAt < 180L) {
-                image.close()
+                closeQuietly(image)
                 return@setOnImageAvailableListener
             }
             lastConversionAt = now
             try {
                 val bmp = imageToBitmap(image, capW, capH)
                 if (bmp != null) {
+                    lastRealFrameAt = now
+                    stallWarned = false
+                    frameFailures = 0
                     frameSource.publish(
                         Frame(
                             bitmap = bmp,
@@ -221,11 +248,15 @@ class CaptureService : Service() {
                             scaleY = screen.y / capH.toFloat(),
                         )
                     )
+                } else {
+                    noteFrameFailure("这一帧转换不出画面")
                 }
             } catch (t: Throwable) {
-                Logger.log("画面转换失败：${t.message}")
+                noteFrameFailure("画面转换失败：${t.message}")
             } finally {
-                image.close()
+                // 有些机型这里会抛「buffer 已关闭」，一旦抛出去整条采集线程就没了，
+                // 表现就是「识别到一次之后再也不识别」，所以这里必须兜住。
+                closeQuietly(image)
             }
         }, captureHandler)
 
@@ -243,10 +274,52 @@ class CaptureService : Service() {
         } else {
             CaptureBus.clearError()
             CaptureBus.clearPending()
+            lastRealFrameAt = SystemClock.elapsedRealtime()
+            stallWarned = false
+            frameFailures = 0
+            if (!keepAliveStarted) {
+                keepAliveStarted = true
+                captureHandler?.postDelayed(keepAlive, 600L)
+            }
             com.huayan.screene.access.EyeAccessibilityService.instance?.let {
                 com.huayan.screene.access.FloatingPanelController.show()
             }
             Logger.log("捕获已启动：${capW}×${capH}（屏幕 ${screen.x}×${screen.y}）")
+        }
+    }
+
+    private fun closeQuietly(image: Image) {
+        try {
+            image.close()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 连续多帧转不出画面时重建一次虚拟屏幕，避免采集悄悄死掉。 */
+    private fun noteFrameFailure(reason: String) {
+        frameFailures++
+        if (frameFailures == 1 || frameFailures % 5 == 0) {
+            Logger.log("$reason（连续 $frameFailures 次）")
+        }
+        if (frameFailures >= 8) {
+            frameFailures = 0
+            recoverCapture()
+        }
+    }
+
+    fun recoverCapture() {
+        if (!running) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastRecoverAt < 3000L) return
+        lastRecoverAt = now
+        captureHandler?.post {
+            if (!running) return@post
+            Logger.log("画面出不来，正在重建屏幕捕获")
+            try {
+                createVirtualDisplay()
+            } catch (t: Throwable) {
+                Logger.log("重建捕获失败：${describe(t)}")
+            }
         }
     }
 
@@ -257,12 +330,19 @@ class CaptureService : Service() {
                 if (hb != null) {
                     val hw = Bitmap.wrapHardwareBuffer(hb, null)
                     if (hw != null) {
-                        val copy = hw.copy(Bitmap.Config.ARGB_8888, false)
-                        hw.recycle()
-                        hb.close()
+                        val copy = try {
+                            hw.copy(Bitmap.Config.ARGB_8888, false)
+                        } catch (_: Throwable) {
+                            null
+                        } finally {
+                            try {
+                                hw.recycle()
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        // 注意：不要在这里 hb.close()。HardwareBuffer 归这一帧的 Image 所有，
+                        // 提前关掉会让后续帧读不出来，旧版本「识别一次就不动了」就是这么来的。
                         if (copy != null) return copy
-                    } else {
-                        hb.close()
                     }
                 }
             } catch (_: Throwable) {
@@ -278,7 +358,17 @@ class CaptureService : Service() {
         val bmp = Bitmap.createBitmap(paddedW, height, Bitmap.Config.ARGB_8888)
         buffer.rewind()
         bmp.copyPixelsFromBuffer(buffer)
-        return if (paddedW != width) Bitmap.createBitmap(bmp, 0, 0, width, height) else bmp
+        if (paddedW == width) return bmp
+        val trimmed = try {
+            Bitmap.createBitmap(bmp, 0, 0, width, height)
+        } catch (_: Throwable) {
+            null
+        }
+        try {
+            bmp.recycle()
+        } catch (_: Throwable) {
+        }
+        return trimmed
     }
 
     private fun startRotationWatch() {
@@ -308,6 +398,11 @@ class CaptureService : Service() {
 
     private fun stopProjection() {
         running = false
+        keepAliveStarted = false
+        try {
+            captureHandler?.removeCallbacksAndMessages(null)
+        } catch (_: Throwable) {
+        }
         try {
             displayListener?.let {
                 val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
