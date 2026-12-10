@@ -29,4 +29,18 @@ class TimerParserTest {
         check("血量 88", null, TimerParser.NO_MARKER)
         check("准备开始", null, TimerParser.NO_NUMBER)
     }
+
+    @Test
+    fun withSUnit() {
+        check("30S", 30, TimerParser.OK)
+        check("30s", 30, TimerParser.OK)
+        check("30 S", 30, TimerParser.OK)
+        check("\uFF13\uFF10\uFF33", 30, TimerParser.OK)
+        check("12.5s", 12, TimerParser.OK)
+        check("1\u520630S", 90, TimerParser.OK)
+        check("1:30s", 90, TimerParser.OK)
+        check("3 0S", 30, TimerParser.OK)
+        check("Speed 3", null, TimerParser.NO_MARKER)
+        check("S3", null, TimerParser.NO_MARKER)
+    }
 }

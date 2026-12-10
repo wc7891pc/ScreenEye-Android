@@ -193,7 +193,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
-                    android:text="v1.0 起只认「数字后面带秒」的倒计时，例如「剩余 30 秒」。只框到数字、没有「秒」字不会触发。"
+                    android:text="v1.0 起只认「数字后面带单位」的倒计时，例如「剩余 30 秒」「30S」。只框到数字、没有单位不会触发。"
                     android:textColor="@color/warning"
                     android:textSize="11sp" />
             </LinearLayout>

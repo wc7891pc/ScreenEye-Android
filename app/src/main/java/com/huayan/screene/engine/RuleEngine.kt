@@ -170,7 +170,7 @@ class RuleEngine(
                         if (why == TimerParser.NO_MARKER && now - st.lastMarkerWarn > 8000L) {
                             st.lastMarkerWarn = now
                             val shown = ocr.text.trim().take(28).ifBlank { "（没读到字）" }
-                            Logger.log("规则「${rule.name}」：读到「$shown」里有数字，但数字后面没有「秒」字，不按秒数触发")
+                            Logger.log("规则「${rule.name}」：读到「$shown」里有数字，但数字后面没有「秒」或 S，不按秒数触发")
                         }
                         return
                     }
@@ -309,7 +309,7 @@ class RuleEngine(
                     when {
                         value != null -> "读到「$shown」\n✓ 识别为 $value 秒"
                         why == TimerParser.NO_MARKER ->
-                            "读到「$shown」\n✗ 有数字但没有「秒」字，不会触发。把区域拉大，把「秒」也框进来"
+                            "读到「$shown」\n✗ 有数字但没有「秒」或 S，不会触发。把区域拉大，把单位也框进来"
                         else -> "读到「$shown」\n✗ 没读到数字"
                     }
                 }

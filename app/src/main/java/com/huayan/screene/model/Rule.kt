@@ -54,7 +54,7 @@ data class Rule(
 ) {
     fun triggerLabel(): String = when (trigger) {
         TRIGGER_TEXT -> "文字「$text」"
-        TRIGGER_TIMER -> "秒数停住 ${timerSeconds} 秒（须带「秒」）"
+        TRIGGER_TIMER -> "秒数停住 ${timerSeconds} 秒（须带「秒」或 S）"
         TRIGGER_TEMPLATE -> "图案"
         else -> trigger
     }
